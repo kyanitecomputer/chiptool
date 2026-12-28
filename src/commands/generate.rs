@@ -136,6 +136,7 @@ pub fn generate(args: Generate) -> Result<()> {
             let opts = generate::go::GoOptions {
                 package_name: args.package,
                 reg_import: args.reg_import,
+                ..Default::default()
             };
             let items = generate::go::GoGenerator.generate(&ir, &opts)?;
             for (filename, content) in items {

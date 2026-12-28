@@ -1,52 +1,44 @@
+use std::collections::BTreeSet;
+
 use anyhow::Result;
+
+use super::comment;
+use super::names::{unique, Names};
 use crate::ir::*;
-use super::GoOptions;
 
-/// Render a device's peripheral instances and IRQ constants as Go const/var blocks.
-///
-/// Does NOT emit a package declaration — the caller in mod.rs handles the file
-/// header so multiple devices can be merged into one device.gen.go without
-/// duplicate package lines.
-pub fn render(_ir: &IR, device: &Device, _opts: &GoOptions) -> Result<String> {
+/// Render the base addresses and interrupt numbers of a device.
+pub fn render(device: &Device, names: &Names) -> Result<String> {
+    let bases = device.peripherals.iter().map(|p| {
+        (
+            &p.name,
+            &p.description,
+            "Base",
+            format!("{:#x}", p.base_address),
+        )
+    });
+    let irqs = device
+        .interrupts
+        .iter()
+        .map(|i| (&i.name, &i.description, "IRQ", i.value.to_string()));
+    Ok(group("Base addresses.", bases, names)? + &group("Interrupt numbers.", irqs, names)?)
+}
+
+fn group<'a>(
+    title: &str,
+    items: impl Iterator<Item = (&'a String, &'a Option<String>, &'static str, String)>,
+    names: &Names,
+) -> Result<String> {
+    let mut seen = BTreeSet::new();
     let mut out = String::new();
-
-    // One constant per peripheral base address.
-    // Use SCREAMING_SNAKE_CASE_BASE for tamago naming convention.
-    // Use uint64 literal for addresses > 32-bit (e.g. AST2700 DRAM at 0x400000000).
-    if !device.peripherals.is_empty() {
-        out.push_str("// Peripheral base addresses\nconst (\n");
-        for periph in &device.peripherals {
-            let const_name = periph.name.to_uppercase() + "_BASE";
-            let desc = periph.description.as_deref().unwrap_or(&periph.name);
-            if periph.base_address > 0xFFFF_FFFF {
-                out.push_str(&format!(
-                    "    // {} {}\n    {} = uint64(0x{:x})\n",
-                    const_name, desc, const_name, periph.base_address
-                ));
-            } else {
-                out.push_str(&format!(
-                    "    // {} {}\n    {} = 0x{:x}\n",
-                    const_name, desc, const_name, periph.base_address
-                ));
-            }
-        }
-        out.push_str(")\n\n");
+    for (name, description, suffix, value) in items {
+        let ident = names.word(name) + suffix;
+        unique(&mut seen, &ident, "the device")?;
+        out += &comment(description.as_deref().unwrap_or(name), "\t");
+        out += &format!("\t{ident} = {value}\n");
     }
-
-    // IRQ numbers as untyped integer constants.
-    // Named SCREAMING_SNAKE_CASE_IRQ.
-    if !device.interrupts.is_empty() {
-        out.push_str("// IRQ numbers\nconst (\n");
-        for interrupt in &device.interrupts {
-            let const_name = interrupt.name.to_uppercase() + "_IRQ";
-            let desc = interrupt.description.as_deref().unwrap_or(&interrupt.name);
-            out.push_str(&format!(
-                "    // {} {}\n    {} = {}\n",
-                const_name, desc, const_name, interrupt.value
-            ));
-        }
-        out.push_str(")\n");
-    }
-
-    Ok(out)
+    Ok(if out.is_empty() {
+        out
+    } else {
+        format!("\n// {title}\nconst (\n{out})\n")
+    })
 }

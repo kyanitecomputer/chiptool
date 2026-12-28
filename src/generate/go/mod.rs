@@ -1,57 +1,43 @@
+//! Go backend.
+//!
+//! A block becomes a struct with the base address and one `Read` and `Write`
+//! method per register, a fieldset an integer type with a getter and a `With`
+//! method per field, an enum a type with constants. One file per module, the
+//! output is formatted like `gofmt` does it.
+
 mod block;
-mod fieldset;
-mod enumm;
 mod device;
+mod enumm;
+mod fieldset;
+mod names;
 
-use anyhow::Result;
-use std::collections::BTreeSet;
-use crate::ir::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{bail, Result};
+
 use super::CodeGenerator;
+use crate::ir::*;
+use names::Names;
 
-/// Format a potentially multi-line description as Go comment lines.
-///
-/// Each line of `desc` is prefixed with `// ` so that newlines in YAML
-/// descriptions don't produce invalid Go syntax.
-pub fn go_comment(desc: &str) -> String {
-    let mut out = String::new();
-    for line in desc.lines() {
-        out.push_str("// ");
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
-/// Convert snake_case or other names to CamelCase
-pub fn camel_case(s: &str) -> String {
-    let mut result = String::new();
-    let mut capitalize = true;
-    for c in s.chars() {
-        if c == '_' || c == ':' {
-            capitalize = true;
-        } else if capitalize {
-            result.push(c.to_ascii_uppercase());
-            capitalize = false;
-        } else {
-            result.push(c);
-        }
-    }
-    result
-}
-
-/// Options for Go code generation (TamaGo-compatible)
+/// Options for Go code generation.
 pub struct GoOptions {
-    /// Package name for generated code (default: "pac")
+    /// Name of the generated package.
     pub package_name: String,
-    /// Import path for register access (default: "tamago/reg")
+    /// Text after "Package name" in the package comment.
+    pub package_doc: String,
+    /// Import path of the package with `Read32`, `Write32` and so on.
     pub reg_import: String,
+    /// Words that stay in upper case, besides the usual ones of Go.
+    pub initialisms: BTreeSet<String>,
 }
 
 impl Default for GoOptions {
     fn default() -> Self {
         Self {
             package_name: "pac".to_string(),
+            package_doc: "gives access to the registers of the chip.".to_string(),
             reg_import: "tamago/reg".to_string(),
+            initialisms: BTreeSet::new(),
         }
     }
 }
@@ -63,56 +49,208 @@ impl CodeGenerator for GoGenerator {
     type Options = GoOptions;
 
     fn generate(&self, ir: &IR, opts: &Self::Options) -> Result<Vec<(String, Self::Output)>> {
+        // Only what a block uses is written.
+        let fieldsets: BTreeSet<&String> = ir
+            .blocks
+            .values()
+            .flat_map(|b| &b.items)
+            .filter_map(|i| match &i.inner {
+                BlockItemInner::Register(r) => r.fieldset.as_ref(),
+                BlockItemInner::Block(_) => None,
+            })
+            .collect();
+        let mut enums: BTreeSet<&String> = BTreeSet::new();
+        for name in &fieldsets {
+            enums.extend(
+                lookup(&ir.fieldsets, name)?
+                    .fields
+                    .iter()
+                    .filter_map(|f| f.enumm.as_ref()),
+            );
+        }
+        let names = Names::new(opts, ir, &fieldsets, &enums)?;
+
+        // The parts of each module: blocks, then fieldsets, then enums.
+        let mut modules: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (path, b) in &ir.blocks {
+            modules
+                .entry(module(path))
+                .or_default()
+                .push(block::render(b, path, &names)?);
+        }
+        for path in fieldsets {
+            let fs = lookup(&ir.fieldsets, path)?;
+            modules
+                .entry(module(path))
+                .or_default()
+                .push(fieldset::render(fs, path, &names)?);
+        }
+        for path in enums {
+            let e = lookup(&ir.enums, path)?;
+            modules
+                .entry(module(path))
+                .or_default()
+                .push(enumm::render(e, path, &names)?);
+        }
+
         let mut files = Vec::new();
-
-        // Collect fieldsets referenced by any block so we can emit them once
-        // in a dedicated file rather than inline in each block file.
-        // This prevents duplicate `const` declarations when multiple blocks
-        // share the same fieldset (e.g. fmc_v1::SPICTRL used by FMC and SPI).
-        let mut referenced_fieldsets: BTreeSet<String> = Default::default();
-        for block in ir.blocks.values() {
-            for item in &block.items {
-                if let BlockItemInner::Register(reg) = &item.inner {
-                    if let Some(fs_name) = &reg.fieldset {
-                        referenced_fieldsets.insert(fs_name.clone());
-                    }
-                }
-            }
+        for (module, parts) in modules {
+            let body = parts.join("\n");
+            let import = if body.contains("reg.") {
+                format!("import \"{}\"\n\n", opts.reg_import)
+            } else {
+                String::new()
+            };
+            let name = if module.is_empty() {
+                "registers"
+            } else {
+                module
+            };
+            files.push((
+                format!("{}.gen.go", name.to_lowercase()),
+                format!("{}{import}{body}", header(opts)),
+            ));
         }
 
-        // Generate per-block Go files (methods only, no inline fieldsets).
-        for (name, block) in &ir.blocks {
-            let filename = format!("{}.gen.go", name.to_lowercase().replace("::", "_"));
-            let content = block::render_no_fieldsets(ir, block, name, opts)?;
-            files.push((filename, content));
-        }
-
-        // Generate a single fieldsets.gen.go with all unique fieldset consts.
-        if !referenced_fieldsets.is_empty() {
-            let mut fs_content = String::new();
-            fs_content.push_str("// Code generated by chiptool; DO NOT EDIT.\n\n");
-            fs_content.push_str(&format!("package {}\n\n", opts.package_name));
-            for fs_name in &referenced_fieldsets {
-                if let Some(fs) = ir.fieldsets.get(fs_name) {
-                    fs_content.push_str(&fieldset::render(ir, fs, fs_name)?);
-                    fs_content.push('\n');
-                }
-            }
-            files.push(("fieldsets.gen.go".to_string(), fs_content));
-        }
-
-        // Generate a single device.gen.go with peripheral base-address
-        // constants and IRQ numbers.
-        if !ir.devices.is_empty() {
-            let mut device_content = String::new();
-            device_content.push_str("// Code generated by chiptool; DO NOT EDIT.\n\n");
-            device_content.push_str(&format!("package {}\n\n", opts.package_name));
-            for device in ir.devices.values() {
-                device_content.push_str(&device::render(ir, device, opts)?);
-            }
-            files.push(("device.gen.go".to_string(), device_content));
-        }
-
+        let doc = comment(
+            &format!("Package {} {}", opts.package_name, opts.package_doc),
+            "",
+        );
+        let devices = ir
+            .devices
+            .values()
+            .map(|d| device::render(d, &names))
+            .collect::<Result<Vec<_>>>()?;
+        files.push((
+            "device.gen.go".to_string(),
+            format!(
+                "{GENERATED}{doc}package {}\n{}",
+                opts.package_name,
+                devices.concat()
+            ),
+        ));
         Ok(files)
+    }
+}
+
+const GENERATED: &str = "// Code generated by chiptool; DO NOT EDIT.\n\n";
+
+fn header(opts: &GoOptions) -> String {
+    format!("{GENERATED}package {}\n\n", opts.package_name)
+}
+
+fn lookup<'a, T>(map: &'a BTreeMap<String, T>, name: &str) -> Result<&'a T> {
+    match map.get(name) {
+        Some(x) => Ok(x),
+        None => bail!("{name} is used but not defined"),
+    }
+}
+
+/// Module part of a path like `uart_v1::LCR`.
+fn module(path: &str) -> &str {
+    path.rsplit_once("::").map_or("", |(m, _)| m)
+}
+
+/// Format `text` as a comment, each line behind `indent`.
+fn comment(text: &str, indent: &str) -> String {
+    text.trim()
+        .lines()
+        .map(|l| format!("{indent}{}\n", format!("// {}", l.trim()).trim_end()))
+        .collect()
+}
+
+/// `description` as the end of a sentence that starts with `intro`.
+fn describe(intro: &str, description: Option<&str>) -> String {
+    match description.map(str::trim) {
+        Some(d) if !d.is_empty() => format!("{intro}: {d}"),
+        _ => format!("{intro}."),
+    }
+}
+
+/// A function of one statement, on one line when gofmt leaves it there.
+fn func(signature: &str, body: &str) -> String {
+    if signature.len() + body.len() < 95 {
+        format!("func {signature} {{ {body} }}\n")
+    } else {
+        format!("func {signature} {{\n\t{body}\n}}\n")
+    }
+}
+
+/// Smallest unsigned type that holds `bits`.
+fn uint(bits: u32) -> Result<&'static str> {
+    Ok(match bits {
+        1..=8 => "uint8",
+        9..=16 => "uint16",
+        17..=32 => "uint32",
+        33..=64 => "uint64",
+        _ => bail!("no Go type with {bits} bits"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const YAML: &str = "
+block/uart_v1::UART:
+  description: Serial port
+  items:
+    - { name: LINE_CTRL, description: Line settings, byte_offset: 0x0c, fieldset: 'uart_v1::LINE_CTRL' }
+    - { name: SCRATCH, byte_offset: 0x20, access: Read, array: { len: 4, stride: 4 } }
+    - { name: CH, byte_offset: 0x40, array: { len: 2, stride: 0x10 }, block: 'uart_v1::CH' }
+block/uart_v1::CH:
+  items:
+    - { name: DATA, byte_offset: 0, access: Write, bit_size: 8 }
+fieldset/uart_v1::LINE_CTRL:
+  description: Line settings
+  fields:
+    - { name: DLAB, description: 'Bit [7]: Divisor access', bit_offset: 7, bit_size: 1 }
+    - { name: WLS, bit_offset: 0, bit_size: 2, enum: 'uart_v1::WORD_LEN' }
+    - { name: IRQ_LVL, bit_offset: 8, bit_size: 4, array: { len: 3, stride: 4 } }
+enum/uart_v1::WORD_LEN:
+  bit_size: 2
+  variants:
+    - { name: BITS_5, value: 0 }
+    - { name: BITS_8_1, description: Eight, value: 3 }
+";
+
+    fn generate(yaml: &str) -> Result<String> {
+        let ir: IR = serde_yaml::from_str(yaml)?;
+        let opts = GoOptions {
+            initialisms: ["UART".to_string()].into(),
+            ..Default::default()
+        };
+        Ok(GoGenerator
+            .generate(&ir, &opts)?
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect())
+    }
+
+    #[test]
+    fn typed_registers() {
+        let out = generate(YAML).unwrap();
+        for want in [
+            "// UART: Serial port\ntype UART struct {\n\tBase uintptr\n}\n",
+            "func (p UART) ReadLineCtrl() LineCtrl { return LineCtrl(reg.Read32(p.Base + 0xc)) }\n",
+            "func (p UART) WriteLineCtrl(v LineCtrl) { reg.Write32(p.Base+0xc, uint32(v)) }\n",
+            "func (p UART) ReadScratch(n int) uint32 { return reg.Read32(p.Base + 0x20 + uintptr(n)*0x4) }\n",
+            "func (p UART) Ch(n int) Ch { return Ch{p.Base + 0x40 + uintptr(n)*0x10} }\n",
+            "func (p Ch) WriteData(v uint8) { reg.Write8(p.Base, v) }\n",
+            "type LineCtrl uint32\n",
+            "// Dlab returns bit [7]: Divisor access\nfunc (v LineCtrl) Dlab() bool { return v&(1<<7) != 0 }\n",
+            "func (v LineCtrl) Wls() UARTWordLen { return UARTWordLen(v & 0x3) }\n",
+            "func (v LineCtrl) IRQLvl(n int) uint8 { return uint8(v >> (8 + n*4) & 0xf) }\n",
+            "\tUARTWordLenBits5 UARTWordLen = 0\n\t// Eight\n\tUARTWordLenBits8_1 UARTWordLen = 3\n",
+        ] {
+            assert!(out.contains(want), "missing:\n{want}\nin:\n{out}");
+        }
+        assert!(!out.contains("WriteScratch") && !out.contains("ReadData"));
+    }
+
+    #[test]
+    fn name_collision() {
+        let twice = YAML.replace("name: SCRATCH", "name: LINE__CTRL");
+        assert!(generate(&twice).is_err());
     }
 }
