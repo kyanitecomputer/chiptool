@@ -1,13 +1,12 @@
 pub mod rust;
-pub mod c;     // Phase 3: C generator
-pub mod go;     // Phase 4: Go generator
+pub mod go;
 
 use anyhow::Result;
 use crate::ir::IR;
 
 /// Common trait for all code generators.
 pub trait CodeGenerator {
-    /// Output type: TokenStream for Rust, String for C/Go
+    /// Output type: TokenStream for Rust, String for Go
     type Output;
     /// Language-specific options
     type Options;
