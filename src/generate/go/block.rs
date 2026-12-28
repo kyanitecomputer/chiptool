@@ -130,7 +130,7 @@ fn address(offset: u32, array: Option<&Array>, alone: bool) -> String {
         terms.push(format!("{offset:#x}"));
     }
     match array {
-        Some(Array::Regular(a)) => terms.push(format!("uintptr(n)*{:#x}", a.stride)),
+        Some(Array::Regular(a)) => terms.push(format!("index(n, {})*{:#x}", a.len, a.stride)),
         Some(Array::Cursed(a)) => {
             let offsets: Vec<String> = a.offsets.iter().map(|o| format!("{o:#x}")).collect();
             terms.push(format!("[...]uintptr{{{}}}[n]", offsets.join(", ")));

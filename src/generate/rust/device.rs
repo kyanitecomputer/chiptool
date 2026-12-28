@@ -181,11 +181,7 @@ fn render_interrupt_trait_impl(opts: &super::Options, d: &Device) -> TokenStream
 }
 
 /// Generate the `#[cfg(feature = "rt")]` vector table, arch-specific.
-fn render_vector_table(
-    opts: &super::Options,
-    d: &Device,
-    names: &[Ident],
-) -> Result<TokenStream> {
+fn render_vector_table(opts: &super::Options, d: &Device, names: &[Ident]) -> Result<TokenStream> {
     let span = Span::call_site();
 
     match opts.arch() {

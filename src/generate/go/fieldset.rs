@@ -33,10 +33,11 @@ fn field(f: &Field, ty: &str, name: &str, width: u32, names: &Names) -> Result<S
     let (index, shift) = match &f.array {
         None => ("", offset.to_string()),
         Some(Array::Regular(a)) => {
+            let n = format!("index(n, {})", a.len);
             let step = if a.stride == 1 {
-                "n".to_string()
+                n
             } else {
-                format!("n*{}", a.stride)
+                format!("{n}*{}", a.stride)
             };
             let shift = match (offset, a.stride) {
                 (0, 1) => step,
