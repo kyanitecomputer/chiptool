@@ -2,8 +2,8 @@ use crate::commands::{
     apply_transform, clean_up_ir, get_generate_opts, load_svd, GenerateShared, NamespaceMode,
     RustArch,
 };
-use crate::{generate, svd2ir};
 use crate::generate::CodeGenerator;
+use crate::{generate, svd2ir};
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, ValueEnum};
 use std::fs;
@@ -136,6 +136,7 @@ pub fn generate(args: Generate) -> Result<()> {
             let opts = generate::go::GoOptions {
                 package_name: args.package,
                 reg_import: args.reg_import,
+                ..Default::default()
             };
             let items = generate::go::GoGenerator.generate(&ir, &opts)?;
             for (filename, content) in items {

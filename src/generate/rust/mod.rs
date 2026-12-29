@@ -9,8 +9,8 @@ use quote::quote;
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-use crate::ir::*;
 use super::CodeGenerator;
+use crate::ir::*;
 
 pub use block::render as block_render;
 pub use device::{render as device_render, render_device_x};

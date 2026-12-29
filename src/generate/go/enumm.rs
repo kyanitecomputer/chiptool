@@ -1,34 +1,45 @@
+use std::collections::BTreeSet;
+
 use anyhow::Result;
+
+use super::names::{unique, Kind, Names};
+use super::{comment, describe, uint};
 use crate::ir::*;
-use super::camel_case;
 
-/// Render an enum as Go type + constants
-pub fn render(enumm: &Enum, enum_name: &str) -> Result<String> {
-    let mut out = String::new();
-    let type_name = camel_case(enum_name);
-
-    let go_type = go_type_for_bits(enumm.bit_size);
-    out.push_str(&format!("/* Enum: {} */\n", enum_name));
-    out.push_str(&format!("type {} {}\n\n", type_name, go_type));
-
-    out.push_str("const (\n");
-    for variant in &enumm.variants {
-        out.push_str(&format!(
-            "    {} {} = {}\n",
-            camel_case(&variant.name), type_name, variant.value
-        ));
+/// Render an enum as a type with one constant per value.
+pub fn render(e: &Enum, path: &str, names: &Names) -> Result<String> {
+    let ty = names.get(Kind::Enum, path)?;
+    let mut out = comment(&describe(ty, e.description.as_deref()), "");
+    out += &format!("type {ty} {}\n\nconst (\n", uint(e.bit_size)?);
+    let mut seen = BTreeSet::new();
+    let consts: Vec<(String, u64, Option<&str>)> = e
+        .variants
+        .iter()
+        .map(|v| {
+            (
+                format!("{ty}{}", names.word(&v.name)),
+                v.value,
+                v.description.as_deref(),
+            )
+        })
+        .collect();
+    for (i, (name, value, description)) in consts.iter().enumerate() {
+        unique(&mut seen, name, path)?;
+        if let Some(d) = description {
+            out += &comment(d, "\t");
+        }
+        // gofmt aligns neighbours without a comment between them.
+        let start = (0..=i).rev().find(|&j| consts[j].2.is_some()).unwrap_or(0);
+        let end = (i + 1..consts.len())
+            .find(|&j| consts[j].2.is_some())
+            .unwrap_or(consts.len());
+        let width = consts[start..end]
+            .iter()
+            .map(|c| c.0.len())
+            .max()
+            .unwrap_or(0);
+        out += &format!("\t{name:width$} {ty} = {value}\n");
     }
-    out.push_str(")\n");
-
+    out += ")\n";
     Ok(out)
-}
-
-fn go_type_for_bits(bit_size: u32) -> &'static str {
-    match bit_size {
-        1..=8 => "uint8",
-        9..=16 => "uint16",
-        17..=32 => "uint32",
-        33..=64 => "uint64",
-        _ => "uint32",
-    }
 }
