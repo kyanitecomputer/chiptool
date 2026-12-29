@@ -14,7 +14,6 @@ use std::path::PathBuf;
 #[derive(Clone, Debug, ValueEnum)]
 pub enum Language {
     Rust,
-    C,
     Go,
 }
 
@@ -40,7 +39,7 @@ pub struct Generate {
     #[clap(flatten)]
     pub gen_shared: GenerateShared,
 
-    /// Output language (rust, c, go)
+    /// Output language (rust or go)
     #[clap(short, long, value_enum, default_value = "rust")]
     pub language: Language,
 
@@ -131,17 +130,6 @@ pub fn generate(args: Generate) -> Result<()> {
             )?;
             if !device_x.is_empty() {
                 fs::write(output_dir.join("device.x"), device_x)?;
-            }
-        }
-        Language::C => {
-            let opts = generate::c::COptions::default();
-            let items = generate::c::CGenerator.generate(&ir, &opts)?;
-            for (filename, content) in items {
-                let path = output_dir.join(filename);
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(path, content)?;
             }
         }
         Language::Go => {
